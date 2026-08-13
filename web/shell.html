@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GPU Swarm</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #0b0710;
+      color: #efe7ff;
+      font-family: "Segoe UI", "Trebuchet MS", sans-serif;
+      overflow: hidden;
+    }
+    #canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      outline: none;
+      background: #120818;
+    }
+    #overlay {
+      position: fixed;
+      left: 16px;
+      top: 12px;
+      pointer-events: none;
+      text-shadow: 0 1px 2px #000, 0 0 12px #3a1866;
+      font-size: 14px;
+      line-height: 1.45;
+      white-space: pre;
+    }
+    #overlay b { color: #7ef0ff; }
+    #help {
+      position: fixed;
+      right: 16px;
+      bottom: 14px;
+      pointer-events: none;
+      opacity: 0.75;
+      font-size: 12px;
+      text-align: right;
+      white-space: pre;
+    }
+    #boot {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 18px;
+      letter-spacing: 0.08em;
+      background: #0b0710;
+      z-index: 2;
+    }
+  </style>
+</head>
+<body>
+  <div id="boot">LOADING WEBGPU…</div>
+  <canvas id="canvas" width="1600" height="900" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
+  <div id="overlay"></div>
+  <div id="help">WASD move   SHIFT sprint   1/2/3 = 50k/200k/500k
+G grid/flow   wheel zoom   SPACE pause   R restart</div>
+  <script>
+    function bindCanvas() {
+      return document.getElementById('canvas');
+    }
+    function showBoot(text, isErr) {
+      var boot = document.getElementById('boot');
+      if (!boot) return;
+      boot.style.display = 'flex';
+      boot.style.whiteSpace = 'pre-wrap';
+      boot.style.fontSize = '14px';
+      boot.style.letterSpacing = '0';
+      boot.style.padding = '24px';
+      boot.style.textAlign = 'left';
+      boot.style.alignItems = 'flex-start';
+      boot.style.justifyContent = 'flex-start';
+      if (isErr) boot.style.color = '#ffb4b4';
+      if (boot.dataset.log) boot.textContent += '\n' + text;
+      else { boot.textContent = text; boot.dataset.log = '1'; }
+    }
+    var Module = {
+      canvas: bindCanvas(),
+      locateFile: function (path) { return path; },
+      print: function (t) {
+        console.log(t);
+        var boot = document.getElementById('boot');
+        if (boot && boot.style.display !== 'none') showBoot(t, false);
+      },
+      printErr: function (t) {
+        console.error(t);
+        showBoot(t, true);
+      },
+      preRun: [function () {
+        Module.canvas = bindCanvas();
+      }],
+      onAbort: function (what) {
+        showBoot('Aborted: ' + what, true);
+      }
+    };
+    if (!navigator.gpu) {
+      document.getElementById('boot').textContent =
+        'WebGPU is not available. Use Chrome or Edge.';
+    } else if (Module.canvas) {
+      Module.canvas.focus();
+    }
+  </script>
+  {{{ SCRIPT }}}
+</body>
+</html>

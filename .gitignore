@@ -1,0 +1,48 @@
+# Build trees (FetchContent drops GLFW / WebGPU here)
+build/
+build-*/
+out/
+d/
+cmake-build-*/
+
+# IDE
+.vs/
+.idea/
+.vscode/
+*.user
+CMakeUserPresets.json
+
+# Compiled / linked artifacts
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.obj
+*.so
+*.dylib
+*.a
+*.wasm
+*.js
+*.data
+*.html
+!web/shell.html
+
+# CMake noise
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+compile_commands.json
+CTestTestfile.cmake
+Testing/
+*.log
+
+# Local OS junk
+.DS_Store
+Thumbs.db
+*.swp
+
+# Kenney source pack (runtime uses assets/atlas.png only)
+assets/kenney_tiny_dungeon/
+assets/*.zip
