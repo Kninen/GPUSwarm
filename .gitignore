@@ -46,3 +46,6 @@ Thumbs.db
 # Kenney source pack (runtime uses assets/atlas.png only)
 assets/kenney_tiny_dungeon/
 assets/*.zip
+
+# Local screenshot drop (README uses docs/screenshot.png)
+/screenshot.png

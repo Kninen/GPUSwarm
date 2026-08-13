@@ -6,9 +6,47 @@ The stress target is **500,000 enemies** in GPU storage buffers. The CPU only se
 
 ![GPU Swarm gameplay](docs/screenshot.png)
 
-## What it does
+## Features
 
-You walk an open, infinite hash-world. Most of the ground is outdoor tiles; rooms and ruin walls appear only sometimes. Enemies spawn off-camera and slowly ramp toward the cap. Garlic aura, orbiting knives, and bolts kill automatically. XP gems drop under the swarm. WASD to move, mouse-wheel to zoom.
+**Swarm**
+- Up to **500,000** enemies in GPU storage buffers (keys **1 / 2 / 3** set the target to 50k / 200k / 500k)
+- Slow spawn ramp at the start (~24, then accelerating toward the cap) instead of dumping the whole horde at once
+- Three enemy kinds with different HP, speed, and size (Kenney bat / slime / ghost tiles)
+- Spawn just outside the camera; stragglers that fall too far behind are placed back on the rim
+- Enemies keep a little personal space (capped neighbor samples, not rigid physics)
+- GPU flow field so the mass paths around walls instead of walking through them
+- Dead enemies drop XP gems **under** the swarm and respawn on the rim in the same compute pass
+
+**Combat**
+- Automatic garlic aura (falloff DPS around the player)
+- Orbiting knives (count grows with level)
+- Radial bolt ring (count grows with level)
+- XP pickup with a magnet radius; level-ups grow aura, knives, and bolts (cap level 8)
+- Player HP, i-frames, hit shake, and death (`R` to restart)
+
+**World**
+- Infinite hash map — no chunk files on disk
+- Open outdoor ground most of the time; hashed rooms with door gaps and short ruin walls appear only sometimes
+- Origin is always walkable
+- Kenney Tiny Dungeon tiles: outdoor ground, pebble/spot variants, room interiors, walls, and sparse ground overlays
+- Player slides on walls instead of sticking
+
+**Camera and feel**
+- WASD / arrows, Shift sprint
+- Mouse-wheel zoom (also `-` / `=`); zoom stays in a range the 128×128 tile grid can still cover
+- Pause (`Space`), present-mode cycle on native (`V`)
+- HUD: FPS, HP, level, XP, kills, alive/target, adapter, present mode, CPU workers, GPU workgroups
+
+**Rendering and GPU**
+- One packed atlas (`assets/atlas.png`) for tiles, player, enemies, gems, and weapons
+- Draw order: tiles → gems → enemies → projectiles/knives → player
+- Compute workgroups of 256 for enemies / hash / flow, 64 for FX
+- Native: wgpu-native. Web: Emscripten + Dawn WebGPU. Same C++ source.
+
+**Debug overlays**
+- `G` cycles off → tile grid → flow-field colors (red/green = direction)
+
+## Controls
 
 | Key | Action |
 |---|---|
@@ -19,7 +57,7 @@ You walk an open, infinite hash-world. Most of the ground is outdoor tiles; room
 | G | Overlay: off / tile grid / flow field |
 | V | Cycle present mode (native) |
 | 1 / 2 / 3 | Target 50k / 200k / **500k** enemies |
-| Mouse wheel | Zoom |
+| Mouse wheel or `-` / `=` | Zoom |
 | Esc | Quit (native) |
 
 ## How the hard parts are solved
