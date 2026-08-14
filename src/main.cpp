@@ -9,6 +9,7 @@
 
 #if defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
+#include <emscripten/html5.h>
 #endif
 
 namespace {
@@ -48,6 +49,18 @@ void frame() {
 
 #if defined(__EMSCRIPTEN__)
 void tick() {
+    uint32_t cw = 0, ch = 0;
+    gpu_web_canvas_pixels(&cw, &ch);
+    if (cw != g_gpu.width || ch != g_gpu.height) {
+        if (g_game_ready) {
+            g_game.resize(cw, ch);
+        } else if (g_gpu.boot_ready()) {
+            g_gpu.configure_surface(cw, ch);
+        } else {
+            g_gpu.width = cw;
+            g_gpu.height = ch;
+        }
+    }
     if (!g_game_ready) {
         g_gpu.poll_boot();
         ++g_boot_frames;
@@ -114,6 +127,13 @@ int main(int argc, char** argv) {
         fbw = w;
         fbh = h;
     }
+#if defined(__EMSCRIPTEN__)
+    uint32_t cw = uint32_t(fbw), ch = uint32_t(fbh);
+    gpu_web_canvas_pixels(&cw, &ch);
+    emscripten_set_canvas_element_size("#canvas", int(cw), int(ch));
+    fbw = int(cw);
+    fbh = int(ch);
+#endif
     if (!g_gpu.init(g_window, uint32_t(fbw), uint32_t(fbh))) {
         std::fprintf(stderr, "WebGPU init failed. Native: GPU driver. Web: chrome://gpu\n");
         return 1;

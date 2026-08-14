@@ -55,6 +55,11 @@ struct GpuTexture {
 
 bool gpu_load_texture_rgba8(WGPUDevice device, WGPUQueue queue, const char* path, GpuTexture* out);
 
+#if defined(__EMSCRIPTEN__)
+// CSS size × devicePixelRatio so 1 framebuffer pixel maps to 1 screen pixel.
+void gpu_web_canvas_pixels(uint32_t* out_w, uint32_t* out_h);
+#endif
+
 #ifndef WGPU_DEPTH_SLICE_UNDEFINED
 #define WGPU_DEPTH_SLICE_UNDEFINED (0xffffffffu)
 #endif

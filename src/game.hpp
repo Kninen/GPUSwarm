@@ -29,7 +29,9 @@ private:
     void write_params();
     void restart();
     void encode_compute(WGPUCommandEncoder enc);
+    void ensure_depth(uint32_t w, uint32_t h);
     WGPUBindGroup make_compute_bind();
+    WGPUBindGroup make_cull_bind();
     WGPUBindGroup bind_pipeline(WGPURenderPipeline pipe, const WGPUBindGroupEntry* entries,
                                 uint32_t count);
 
@@ -55,9 +57,14 @@ private:
     WGPURenderPipeline p_gem_ = nullptr;
     WGPURenderPipeline p_proj_ = nullptr;
     WGPURenderPipeline p_player_ = nullptr;
+    WGPURenderPipeline p_pillar_ = nullptr;
     WGPUBindGroupLayout tile_bgl_ = nullptr;
     WGPUPipelineLayout tile_pl_ = nullptr;
+    WGPUBindGroupLayout cull_bgl_ = nullptr;
+    WGPUPipelineLayout cull_pl_ = nullptr;
+    WGPUComputePipeline p_cull_ = nullptr;
     WGPUBindGroup compute_bg_ = nullptr;
+    WGPUBindGroup cull_bg_ = nullptr;
     WGPUBindGroup bg_bg_ = nullptr;
     WGPUBindGroup bg_enemy_ = nullptr;
     WGPUBindGroup bg_gem_ = nullptr;
@@ -73,7 +80,13 @@ private:
     WGPUBuffer buf_stats_ = nullptr;
     WGPUBuffer buf_stats_read_ = nullptr;
     WGPUBuffer buf_flow_ = nullptr;
+    WGPUBuffer buf_visible_ = nullptr;
+    WGPUBuffer buf_indirect_ = nullptr;
     GpuTexture atlas_;
+    WGPUTexture depth_tex_ = nullptr;
+    WGPUTextureView depth_view_ = nullptr;
+    uint32_t depth_w_ = 0;
+    uint32_t depth_h_ = 0;
 
     uint32_t enemy_count_ = 0;
     uint32_t enemy_target_ = 500000;
@@ -103,6 +116,10 @@ private:
     uint32_t last_hits_ = 0;
     bool test_aura_only_ = false;
     float spawn_accum_ = 0.f;
+    uint32_t tile_instances_ = 16384;
+    bool flow_valid_ = false;
+    int flow_tx_ = 0;
+    int flow_ty_ = 0;
 
     float fps_ = 0.f;
     float fps_accum_ = 0.f;

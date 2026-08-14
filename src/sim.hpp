@@ -42,6 +42,26 @@ inline float spawn_rate(float time) {
     return std::min(kSpawnPerSecMax, kSpawnPerSec + kSpawnAccel * std::max(time, 0.f));
 }
 
+inline float pixels_per_world(float zoom, float fb_h) {
+    return 0.5f * std::max(fb_h, 1.f) * std::max(zoom, 0.0001f);
+}
+
+inline float snap_zoom_to_pixels(float zoom, float fb_h) {
+    const float ppu = pixels_per_world(zoom, fb_h);
+    const float snapped = std::clamp(std::round(ppu), 1.f, 48.f);
+    return snapped / (0.5f * std::max(fb_h, 1.f));
+}
+
+inline float clamp_pixel_zoom(float zoom, float fb_h, float min_zoom, float max_zoom) {
+    zoom = std::clamp(zoom, min_zoom, max_zoom);
+    zoom = snap_zoom_to_pixels(zoom, fb_h);
+    if (zoom < min_zoom) {
+        const float ppu = std::max(1.f, std::ceil(pixels_per_world(min_zoom, fb_h)));
+        zoom = ppu / (0.5f * std::max(fb_h, 1.f));
+    }
+    return std::min(zoom, max_zoom);
+}
+
 inline float camera_half_height(float zoom) { return 1.f / std::max(zoom, 0.0001f); }
 
 inline float camera_half_width(float zoom, float aspect) {
@@ -174,7 +194,7 @@ inline bool map_in_room(int tx, int ty) {
     return lx > f.x0 && lx < f.x1 - 1 && ly > f.y0 && ly < f.y1 - 1;
 }
 
-inline bool is_wall_tile(int tx, int ty) {
+inline bool map_structure_wall(int tx, int ty) {
     const int sx = map_floor_div(tx, kMapSector);
     const int sy = map_floor_div(ty, kMapSector);
     const MapFeature f = map_feature(sx, sy);
@@ -186,6 +206,20 @@ inline bool is_wall_tile(int tx, int ty) {
         if (on_ring && !map_rect_has(lx, ly, f.dx0, f.dy0, f.dx1, f.dy1)) return true;
     }
     return f.ruin && map_rect_has(lx, ly, f.rx0, f.ry0, f.rx1, f.ry1);
+}
+
+// Wooden pillar base (atlas row 7 tile 4). Blocks walking; capital is drawn on the tile north.
+inline bool map_is_pillar_base(int tx, int ty) {
+    if (tx >= -2 && tx <= 2 && ty >= -2 && ty <= 2) return false;
+    if (map_structure_wall(tx, ty) || map_structure_wall(tx, ty + 1)) return false;
+    if (map_in_room(tx, ty) || map_in_room(tx, ty + 1)) return false;
+    if (map_is_door(tx, ty) || map_is_door(tx, ty + 1)) return false;
+    if ((map_hash(tx, ty + 1) % 61u) == 0u) return false;
+    return (map_hash(tx, ty) % 61u) == 0u;
+}
+
+inline bool is_wall_tile(int tx, int ty) {
+    return map_structure_wall(tx, ty) || map_is_pillar_base(tx, ty);
 }
 
 inline bool map_walkable(int tx, int ty) { return !is_wall_tile(tx, ty); }
@@ -204,6 +238,8 @@ inline constexpr uint32_t kTileGround = 48u;     // row 5 tile 1
 inline constexpr uint32_t kTileGroundAlt = 49u;  // row 5 tile 2
 inline constexpr uint32_t kTileOverA = 64u;      // row 6 tile 5
 inline constexpr uint32_t kTileOverB = 65u;      // row 6 tile 6
+inline constexpr uint32_t kTilePillarTop = 63u;  // row 6 tile 4
+inline constexpr uint32_t kTilePillarBase = 75u; // row 7 tile 4
 
 inline uint32_t map_ground_id(int tx, int ty) {
     const uint32_t h = map_hash(tx, ty);
@@ -213,6 +249,7 @@ inline uint32_t map_ground_id(int tx, int ty) {
 }
 
 inline uint32_t map_tile_id(int tx, int ty) {
+    if (map_is_pillar_base(tx, ty)) return map_ground_id(tx, ty);
     if (!map_walkable(tx, ty)) return kTileWall;
     if (map_in_room(tx, ty)) return kTileRoom;
     return map_ground_id(tx, ty);
@@ -221,6 +258,7 @@ inline uint32_t map_tile_id(int tx, int ty) {
 // Decorative props drawn on top of outdoor ground (0 = none).
 inline uint32_t map_overlay_id(int tx, int ty) {
     if (!map_walkable(tx, ty) || map_in_room(tx, ty) || map_is_door(tx, ty)) return 0u;
+    if (map_is_pillar_base(tx, ty - 1)) return 0u;
     const uint32_t h = map_hash(tx, ty);
     if ((h % 37u) == 0u) return kTileOverA;
     if ((h % 37u) == 1u) return kTileOverB;

@@ -40,7 +40,9 @@ static void test_map_is_open() {
         for (int x = kMapSector; x < kMapSector * 2; x++) {
             if (is_wall_tile(x, y)) {
                 room_walls++;
-                CHECK(map_tile_id(x, y) == kTileWall);
+                const uint32_t id = map_tile_id(x, y);
+                CHECK(id == kTileWall || id == kTileGround || id == kTileGroundAlt ||
+                      id == kTileGroundSpot);
             }
             if (map_is_door(x, y)) {
                 doors++;
@@ -194,6 +196,28 @@ static void test_spawn_ramps() {
     CHECK(spawn_rate(1000.f) == kSpawnPerSecMax);
 }
 
+static void test_pillars() {
+    CHECK(kTilePillarTop == 63u);
+    CHECK(kTilePillarBase == 75u);
+    CHECK(!map_is_pillar_base(0, 0));
+    CHECK(!is_wall_tile(0, 0));
+
+    int n = 0;
+    for (int y = -80; y < 80; y++) {
+        for (int x = -80; x < 80; x++) {
+            if (!map_is_pillar_base(x, y)) continue;
+            n++;
+            CHECK(is_wall_tile(x, y));
+            CHECK(!map_walkable(x, y));
+            CHECK(map_walkable(x, y + 1));
+            CHECK(!map_is_pillar_base(x, y + 1));
+            const uint32_t id = map_tile_id(x, y);
+            CHECK(id == kTileGround || id == kTileGroundAlt || id == kTileGroundSpot);
+        }
+    }
+    CHECK(n > 8);
+}
+
 int main() {
     test_map_is_open();
     test_spawn_outside_camera();
@@ -203,6 +227,7 @@ int main() {
     test_player_hp_and_death();
     test_enemy_keep_distance();
     test_spawn_ramps();
+    test_pillars();
     if (g_fails) {
         std::fprintf(stderr, "%d checks failed\n", g_fails);
         return 1;

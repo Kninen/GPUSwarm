@@ -2,6 +2,7 @@
 
 // GPU simulation + rendering. Compute workgroups are the 500k "workers".
 // Spatial hashing uses a player-centered chunk grid (see cs_hash / walk_chunk).
+// Visible enemies are compacted (cs_cull) and drawn with DrawIndirect.
 
 inline constexpr char kShaderCode[] = R"(
 struct SimParams {
@@ -28,8 +29,10 @@ struct SimParams {
     spawn_radius: f32,
     shake: f32,
     show_grid: u32,
-    _pad0: u32,
-    _pad1: vec2<f32>,
+    vis_span_x: u32,
+    vis_origin: vec2<i32>,
+    fb_size: vec2<f32>,
+    _pad2: vec2<f32>,
 };
 
 struct Enemy {
@@ -69,6 +72,13 @@ struct FlowCell {
     wall: u32,
 };
 
+struct DrawIndirect {
+    vertex_count: u32,
+    instance_count: atomic<u32>,
+    first_vertex: u32,
+    first_instance: u32,
+};
+
 @group(0) @binding(0) var<uniform> P: SimParams;
 @group(0) @binding(1) var<storage, read_write> enemies: array<Enemy>;
 @group(0) @binding(2) var<storage, read_write> projectiles: array<Projectile>;
@@ -77,6 +87,8 @@ struct FlowCell {
 @group(0) @binding(5) var<storage, read_write> enemy_next: array<u32>;
 @group(0) @binding(6) var<storage, read_write> stats: Stats;
 @group(0) @binding(7) var<storage, read_write> flow: array<FlowCell>;
+@group(0) @binding(8) var<storage, read_write> visible_ids: array<u32>;
+@group(0) @binding(9) var<storage, read_write> draw_args: DrawIndirect;
 
 fn hash_u32(x: u32) -> u32 {
     var h = x;
@@ -215,7 +227,7 @@ fn map_in_room(t: vec2<i32>) -> bool {
     return lx > f.x0 && lx < f.x1 - 1 && ly > f.y0 && ly < f.y1 - 1;
 }
 
-fn is_wall_tile(t: vec2<i32>) -> bool {
+fn map_structure_wall(t: vec2<i32>) -> bool {
     let sx = floor_div(t.x, 40);
     let sy = floor_div(t.y, 40);
     let f = map_feature(sx, sy);
@@ -229,6 +241,27 @@ fn is_wall_tile(t: vec2<i32>) -> bool {
         }
     }
     return f.ruin != 0u && map_rect_has(lx, ly, f.rx0, f.ry0, f.rx1, f.ry1);
+}
+
+fn map_is_pillar_base(t: vec2<i32>) -> bool {
+    if (t.x >= -2 && t.x <= 2 && t.y >= -2 && t.y <= 2) {
+        return false;
+    }
+    let north = t + vec2<i32>(0, 1);
+    if (map_structure_wall(t) || map_structure_wall(north)) {
+        return false;
+    }
+    if (map_in_room(t) || map_in_room(north) || map_is_door(t) || map_is_door(north)) {
+        return false;
+    }
+    if ((map_hash(t.x, t.y + 1) % 61u) == 0u) {
+        return false;
+    }
+    return (map_hash(t.x, t.y) % 61u) == 0u;
+}
+
+fn is_wall_tile(t: vec2<i32>) -> bool {
+    return map_structure_wall(t) || map_is_pillar_base(t);
 }
 
 fn map_walkable(t: vec2<i32>) -> bool {
@@ -286,6 +319,17 @@ fn cell_of(world: vec2<f32>) -> vec2<i32> {
 
 fn cell_index(c: vec2<i32>) -> u32 {
     return u32(c.y) * P.grid_dim + u32(c.x);
+}
+
+fn cam_half() -> vec2<f32> {
+    let hh = 1.0 / max(P.zoom, 0.0001);
+    return vec2<f32>(hh * max(P.aspect, 0.01), hh);
+}
+
+fn in_padded_view(world: vec2<f32>, pad: f32) -> bool {
+    let d = abs(world - P.player_pos);
+    let h = cam_half();
+    return d.x <= h.x + pad && d.y <= h.y + pad;
 }
 
 fn spawn_pos(i: u32) -> vec2<f32> {
@@ -452,7 +496,7 @@ fn cs_hash(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= P.enemy_count) { return; }
     let e = enemies[i];
-    if (e.hp <= 0.0 || (e.flags & 1u) == 0u) {
+    if (e.hp <= 0.0 || (e.flags & 1u) == 0u || !in_padded_view(e.pos, P.chunk_size * 3.0)) {
         enemy_next[i] = 0xffffffffu;
         return;
     }
@@ -478,44 +522,46 @@ fn cs_sim_enemies(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (dist_p > 0.001) {
         seek = to_player / dist_p;
     }
+    let full = in_padded_view(e.pos, P.chunk_size * 2.0);
     var dir = seek;
-    if (dist_p < P.spawn_radius * 0.6) {
-        dir = sample_flow(e.pos, seek);
-    }
-
-    // Keep a leap-distance from nearby enemies (capped 9-chunk walk so 500k stays O(1)).
     var sep = vec2<f32>(0.0);
     var packed = 0u;
-    let base = cell_of(e.pos);
-    var seen = 0u;
-    for (var oy = -1; oy <= 1; oy++) {
-        for (var ox = -1; ox <= 1; ox++) {
-            let cc = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), vec2<i32>(i32(P.grid_dim) - 1));
-            var idx = atomicLoad(&chunk_head[cell_index(cc)]);
-            var walk = 0u;
-            while (idx != 0xffffffffu && walk < 10u && seen < 20u) {
-                walk = walk + 1u;
-                if (idx != i) {
-                    let other = enemies[idx];
-                    if (other.hp > 0.0 && (other.flags & 1u) != 0u) {
-                        var d = e.pos - other.pos;
-                        var d2 = dot(d, d);
-                        let minr = 11.0 + e.radius + other.radius;
-                        if (d2 < 0.04) {
-                            let a = f32(i) * 2.3999632 + f32(idx) * 0.7548777;
-                            d = vec2<f32>(cos(a), sin(a));
-                            sep += d * minr;
-                            packed = packed + 1u;
-                            seen = seen + 1u;
-                        } else if (d2 < minr * minr) {
-                            let dist = sqrt(d2);
-                            sep += d * ((minr - dist) / dist);
-                            packed = packed + 1u;
-                            seen = seen + 1u;
+    if (full) {
+        if (dist_p < P.spawn_radius * 0.6) {
+            dir = sample_flow(e.pos, seek);
+        }
+        // Neighbor walk is capped so 500k stays O(1).
+        let base = cell_of(e.pos);
+        var seen = 0u;
+        for (var oy = -1; oy <= 1; oy++) {
+            for (var ox = -1; ox <= 1; ox++) {
+                let cc = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), vec2<i32>(i32(P.grid_dim) - 1));
+                var idx = atomicLoad(&chunk_head[cell_index(cc)]);
+                var walk = 0u;
+                while (idx != 0xffffffffu && walk < 10u && seen < 20u) {
+                    walk = walk + 1u;
+                    if (idx != i) {
+                        let other = enemies[idx];
+                        if (other.hp > 0.0 && (other.flags & 1u) != 0u) {
+                            var d = e.pos - other.pos;
+                            var d2 = dot(d, d);
+                            let minr = 11.0 + e.radius + other.radius;
+                            if (d2 < 0.04) {
+                                let a = f32(i) * 2.3999632 + f32(idx) * 0.7548777;
+                                d = vec2<f32>(cos(a), sin(a));
+                                sep += d * minr;
+                                packed = packed + 1u;
+                                seen = seen + 1u;
+                            } else if (d2 < minr * minr) {
+                                let dist = sqrt(d2);
+                                sep += d * ((minr - dist) / dist);
+                                packed = packed + 1u;
+                                seen = seen + 1u;
+                            }
                         }
                     }
+                    idx = enemy_next[idx];
                 }
-                idx = enemy_next[idx];
             }
         }
     }
@@ -526,14 +572,12 @@ fn cs_sim_enemies(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let crowd = saturate(f32(packed) * 0.12);
     e.vel = dir * spd * (1.0 - crowd * 0.55);
-    var leap = vec2<f32>(0.0);
     let sep_len = length(sep);
     if (sep_len > 0.001) {
         let nsep = sep / sep_len;
         e.vel += nsep * min(sep_len * 4.0, 28.0);
-        leap = nsep * min(sep_len * 0.35, 1.2);
     }
-    var next = e.pos + e.vel * P.dt + leap;
+    var next = e.pos + e.vel * P.dt;
     if (is_wall_world(next)) {
         let nx = vec2<f32>(next.x, e.pos.y);
         let ny = vec2<f32>(e.pos.x, next.y);
@@ -549,31 +593,39 @@ fn cs_sim_enemies(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var dmg = 0.0;
     let hit_r = max(e.radius, 6.5);
-    if (dist_p < P.aura_radius + hit_r) {
-        let fall = 1.0 - clamp(dist_p / max(P.aura_radius, 1.0), 0.0, 1.0);
-        dmg += (55.0 + f32(scaled_level()) * 12.0) * fall * P.dt;
-    }
-    let kcount = min(P.knife_count, 24u);
-    for (var k = 0u; k < kcount; k = k + 1u) {
-        let kp = knife_pos(k);
-        if (distance(e.pos, kp) < P.knife_radius + hit_r) {
-            dmg += (140.0 + f32(scaled_level()) * 18.0) * P.dt;
+    if (full) {
+        if (dist_p < P.aura_radius + hit_r) {
+            let fall = 1.0 - clamp(dist_p / max(P.aura_radius, 1.0), 0.0, 1.0);
+            dmg += (55.0 + f32(scaled_level()) * 12.0) * fall * P.dt;
         }
-    }
-    let bcount = min(P.proj_count, 96u);
-    for (var b = 0u; b < bcount; b = b + 1u) {
-        let bp = bolt_pos(b);
-        if (distance(e.pos, bp) < 7.0 + hit_r) {
-            dmg += (100.0 + f32(scaled_level()) * 14.0) * P.dt;
+        let knife_range = 28.0 + f32(scaled_level()) * 1.5 + P.knife_radius + hit_r + 2.0;
+        if (dist_p < knife_range) {
+            let kcount = min(P.knife_count, 24u);
+            for (var k = 0u; k < kcount; k = k + 1u) {
+                let kp = knife_pos(k);
+                if (distance(e.pos, kp) < P.knife_radius + hit_r) {
+                    dmg += (140.0 + f32(scaled_level()) * 18.0) * P.dt;
+                }
+            }
         }
-    }
+        let bolt_reach = min(72.0 + f32(scaled_level()) * 5.0, P.spawn_radius * 0.34);
+        if (dist_p < bolt_reach + 7.0 + hit_r) {
+            let bcount = min(P.proj_count, 96u);
+            for (var b = 0u; b < bcount; b = b + 1u) {
+                let bp = bolt_pos(b);
+                if (distance(e.pos, bp) < 7.0 + hit_r) {
+                    dmg += (100.0 + f32(scaled_level()) * 14.0) * P.dt;
+                }
+            }
+        }
 
-    e.hp -= dmg;
-    let dist_now = length(P.player_pos - e.pos);
-    if (dist_now < P.player_radius + hit_r) {
-        atomicAdd(&stats.hits, 1u);
-        if (dist_now > 0.001) {
-            e.pos -= (P.player_pos - e.pos) / dist_now * 2.0;
+        e.hp -= dmg;
+        let dist_now = length(P.player_pos - e.pos);
+        if (dist_now < P.player_radius + hit_r) {
+            atomicAdd(&stats.hits, 1u);
+            if (dist_now > 0.001) {
+                e.pos -= (P.player_pos - e.pos) / dist_now * 2.0;
+            }
         }
     }
 
@@ -593,6 +645,18 @@ fn cs_sim_enemies(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     atomicAdd(&stats.alive, 1u);
     enemies[i] = e;
+}
+
+@compute @workgroup_size(256)
+fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= P.enemy_count) { return; }
+    let e = enemies[i];
+    if (e.hp <= 0.0 || (e.flags & 1u) == 0u) { return; }
+    let half = max(e.radius * 2.8, 7.0) + 8.0;
+    if (!in_padded_view(e.pos, half)) { return; }
+    let slot = atomicAdd(&draw_args.instance_count, 1u);
+    visible_ids[slot] = i;
 }
 
 @compute @workgroup_size(64)
@@ -661,8 +725,10 @@ struct SimParams {
     spawn_radius: f32,
     shake: f32,
     show_grid: u32,
-    _pad0: u32,
-    _pad1: vec2<f32>,
+    vis_span_x: u32,
+    vis_origin: vec2<i32>,
+    fb_size: vec2<f32>,
+    _pad2: vec2<f32>,
 };
 
 struct Enemy {
@@ -695,6 +761,7 @@ struct Gem {
 @group(0) @binding(3) var<storage, read> gems: array<Gem>;
 @group(0) @binding(4) var atlas: texture_2d<f32>;
 @group(0) @binding(5) var atlas_samp: sampler;
+@group(0) @binding(6) var<storage, read> visible_ids: array<u32>;
 
 fn enemy_max_hp(kind: u32) -> f32 {
     switch kind {
@@ -716,13 +783,61 @@ struct VSOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) style: f32,
+    @location(3) @interpolate(flat) tile: u32,
 };
 
+fn ppu() -> f32 {
+    return max(floor(0.5 * max(P.fb_size.y, 1.0) * max(P.zoom, 0.0001) + 0.5), 1.0);
+}
+
+fn cam_px() -> vec2<f32> {
+    return floor(P.player_pos * ppu() + vec2<f32>(0.5));
+}
+
+fn shake_px() -> vec2<f32> {
+    let fb = max(P.fb_size, vec2<f32>(1.0));
+    return floor(vec2<f32>(P.shake * 0.002, P.shake * -0.0015) * 0.5 * fb + vec2<f32>(0.5));
+}
+
+fn world_to_pixel(world: vec2<f32>) -> vec2<f32> {
+    let fb = max(P.fb_size, vec2<f32>(1.0));
+    return world * ppu() - cam_px() + 0.5 * fb + shake_px();
+}
+
+fn pixel_to_ndc(px: vec2<f32>) -> vec2<f32> {
+    let fb = max(P.fb_size, vec2<f32>(1.0));
+    return (px / fb) * 2.0 - vec2<f32>(1.0);
+}
+
 fn world_to_clip(world: vec2<f32>) -> vec2<f32> {
-    var q = (world - P.player_pos) * P.zoom;
-    q.x = q.x / max(P.aspect, 0.01);
-    q += vec2<f32>(P.shake * 0.002, P.shake * -0.0015);
-    return q;
+    return pixel_to_ndc(floor(world_to_pixel(world) + vec2<f32>(0.5)));
+}
+
+fn sprite_depth(sort_y: f32, stable: u32) -> f32 {
+    // Map visible camera Y to the depth buffer so top/bottom of the screen
+    // keep distinct order instead of clamping into one band.
+    let z_y = 0.5 + (sort_y - P.player_pos.y) * max(P.zoom, 0.0001) * 0.45;
+    let tie = f32(stable % 32768u) / 32768.0 * (0.45 / max(P.fb_size.y, 1.0));
+    return clamp(z_y + tie, 0.01, 0.98);
+}
+
+fn y_depth(sort_y: f32, stable: u32) -> f32 {
+    return sprite_depth(sort_y, stable);
+}
+
+fn clip_sprite(center: vec2<f32>, corner: vec2<f32>, half_world: f32, stable: u32) -> vec4<f32> {
+    let origin = floor(world_to_pixel(center) + vec2<f32>(0.5));
+    let half_px = max(floor(half_world * ppu() + 0.5), 1.0);
+    return vec4<f32>(pixel_to_ndc(origin + corner * half_px), sprite_depth(center.y, stable), 1.0);
+}
+
+fn clip_tile(t: vec2<i32>, corner: vec2<f32>, sort_y: f32) -> vec4<f32> {
+    let p = ppu();
+    let fb = max(P.fb_size, vec2<f32>(1.0));
+    let tile_px = p * P.chunk_size;
+    let origin = vec2<f32>(f32(t.x), f32(t.y)) * tile_px - cam_px() + 0.5 * fb + shake_px();
+    let px = origin + (corner * 0.5 + vec2<f32>(0.5)) * tile_px;
+    return vec4<f32>(pixel_to_ndc(px), y_depth(sort_y, 0u), 1.0);
 }
 
 fn quad_uv(vid: u32) -> vec2<f32> {
@@ -733,15 +848,23 @@ fn quad_uv(vid: u32) -> vec2<f32> {
     return verts[vid];
 }
 
-fn atlas_uv(id: u32, local: vec2<f32>) -> vec2<f32> {
-    let cols = 12.0;
-    let rows = 11.0;
-    let col = f32(id % 12u);
-    let row = f32(id / 12u);
-    let pad = 0.5 / 16.0;
-    let u = (local.x * (1.0 - 2.0 * pad) + pad + col) / cols;
-    let v = ((1.0 - local.y) * (1.0 - 2.0 * pad) + pad + row) / rows;
-    return vec2<f32>(u, v);
+fn atlas_texel(id: u32, local: vec2<f32>) -> vec4<f32> {
+    let col = i32(id % 12u);
+    let row = i32(id / 12u);
+    let lx = clamp(local.x, 0.0, 0.9999);
+    let ly = clamp(1.0 - local.y, 0.0, 0.9999);
+    let p = vec2<i32>(col * 16 + i32(lx * 16.0), row * 16 + i32(ly * 16.0));
+    return textureLoad(atlas, p, 0);
+}
+
+fn vs_clear() -> VSOut {
+    var o: VSOut;
+    o.clip = vec4<f32>(9.0, 9.0, 0.0, 1.0);
+    o.uv = vec2<f32>(0.0);
+    o.color = vec4<f32>(1.0);
+    o.style = 0.0;
+    o.tile = 0u;
+    return o;
 }
 
 fn enemy_tile(kind: u32) -> u32 {
@@ -754,23 +877,19 @@ fn enemy_tile(kind: u32) -> u32 {
 
 @vertex
 fn vs_enemy(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VSOut {
-    var o: VSOut;
+    var o = vs_clear();
     o.style = 1.0;
-    if (iid >= P.enemy_count) {
-        o.clip = vec4<f32>(9.0, 9.0, 0.0, 1.0);
-        return o;
-    }
-    let e = enemies[iid];
+    let e = enemies[visible_ids[iid]];
     if (e.hp <= 0.0) {
         o.clip = vec4<f32>(9.0, 9.0, 0.0, 1.0);
         return o;
     }
     let uv = quad_uv(vid);
-    let half = max(e.radius * 2.8, 7.0);
-    let wp = e.pos + uv * half;
-    let c = world_to_clip(wp);
-    o.clip = vec4<f32>(c, 0.0, 1.0);
-    o.uv = atlas_uv(enemy_tile(e.kind), uv * 0.5 + vec2<f32>(0.5));
+    let half = select(8.0, 12.0, e.kind == 1u);
+    let local = uv * 0.5 + vec2<f32>(0.5);
+    o.clip = clip_sprite(e.pos, uv, half, visible_ids[iid] + 1u);
+    o.uv = local;
+    o.tile = enemy_tile(e.kind);
     let hurt = clamp(e.hp / enemy_max_hp(e.kind), 0.0, 1.0);
     o.color = vec4<f32>(1.0, 0.25 + 0.75 * hurt, 0.25 + 0.75 * hurt, 1.0);
     return o;
@@ -778,7 +897,7 @@ fn vs_enemy(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
 
 @vertex
 fn vs_gem(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VSOut {
-    var o: VSOut;
+    var o = vs_clear();
     o.style = 2.0;
     if (iid >= P.gem_count) {
         o.clip = vec4<f32>(9.0, 9.0, 0.0, 1.0);
@@ -790,34 +909,41 @@ fn vs_gem(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) ->
         return o;
     }
     let uv = quad_uv(vid);
-    let wp = g.pos + uv * 6.0;
-    o.clip = vec4<f32>(world_to_clip(wp), 0.0, 1.0);
-    o.uv = atlas_uv(114u, uv * 0.5 + vec2<f32>(0.5));
+    let c = world_to_clip(g.pos);
+    if (abs(c.x) > 1.25 || abs(c.y) > 1.25) {
+        o.clip = vec4<f32>(9.0, 9.0, 0.0, 1.0);
+        return o;
+    }
+    o.clip = clip_sprite(g.pos, uv, 8.0, 700001u + iid);
+    o.uv = uv * 0.5 + vec2<f32>(0.5);
+    o.tile = 114u;
     o.color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     return o;
 }
 
 @vertex
 fn vs_proj(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VSOut {
-    var o: VSOut;
+    var o = vs_clear();
     o.style = 3.0;
     let uv = quad_uv(vid);
     if (iid < P.proj_count) {
         let p = projectiles[iid];
         let fwd = normalize(p.vel + vec2<f32>(0.001, 0.0));
         let side = vec2<f32>(-fwd.y, fwd.x);
-        let wp = p.pos + fwd * uv.y * 6.5 + side * uv.x * 1.6;
-        o.clip = vec4<f32>(world_to_clip(wp), 0.0, 1.0);
-        o.uv = atlas_uv(129u, uv * 0.5 + vec2<f32>(0.5));
+        let origin = floor(world_to_pixel(p.pos) + vec2<f32>(0.5));
+        let off = (fwd * uv.y * 6.5 + side * uv.x * 1.6) * ppu();
+        o.clip = vec4<f32>(pixel_to_ndc(origin + off), sprite_depth(p.pos.y, 600001u + iid), 1.0);
+        o.uv = uv * 0.5 + vec2<f32>(0.5);
+        o.tile = 129u;
         o.color = vec4<f32>(1.0, 0.95, 0.55, 1.0);
         return o;
     }
     let k = iid - P.proj_count;
     if (k < P.knife_count) {
         let kp = knife_pos(k);
-        let wp = kp + uv * max(P.knife_radius, 5.0);
-        o.clip = vec4<f32>(world_to_clip(wp), 0.0, 1.0);
-        o.uv = atlas_uv(117u, uv * 0.5 + vec2<f32>(0.5));
+        o.clip = clip_sprite(kp, uv, max(P.knife_radius, 5.0), 800001u + k);
+        o.uv = uv * 0.5 + vec2<f32>(0.5);
+        o.tile = 117u;
         o.color = vec4<f32>(0.85, 0.95, 1.0, 1.0);
         o.style = 2.0;
         return o;
@@ -828,7 +954,7 @@ fn vs_proj(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 
 @fragment
 fn fs_sprite(in: VSOut) -> @location(0) vec4<f32> {
-    let s = textureSample(atlas, atlas_samp, in.uv);
+    let s = atlas_texel(in.tile, in.uv);
     if (s.a < 0.1) {
         discard;
     }
@@ -861,8 +987,10 @@ struct SimParams {
     spawn_radius: f32,
     shake: f32,
     show_grid: u32,
-    _pad0: u32,
-    _pad1: vec2<f32>,
+    vis_span_x: u32,
+    vis_origin: vec2<i32>,
+    fb_size: vec2<f32>,
+    _pad2: vec2<f32>,
 };
 
 struct FlowCell {
@@ -881,13 +1009,62 @@ struct VSOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) uv_over: vec2<f32>,
+    @location(3) @interpolate(flat) tile: u32,
+    @location(4) @interpolate(flat) tile_over: u32,
 };
 
+fn ppu() -> f32 {
+    return max(floor(0.5 * max(P.fb_size.y, 1.0) * max(P.zoom, 0.0001) + 0.5), 1.0);
+}
+
+fn cam_px() -> vec2<f32> {
+    return floor(P.player_pos * ppu() + vec2<f32>(0.5));
+}
+
+fn shake_px() -> vec2<f32> {
+    let fb = max(P.fb_size, vec2<f32>(1.0));
+    return floor(vec2<f32>(P.shake * 0.002, P.shake * -0.0015) * 0.5 * fb + vec2<f32>(0.5));
+}
+
+fn world_to_pixel(world: vec2<f32>) -> vec2<f32> {
+    let fb = max(P.fb_size, vec2<f32>(1.0));
+    return world * ppu() - cam_px() + 0.5 * fb + shake_px();
+}
+
+fn pixel_to_ndc(px: vec2<f32>) -> vec2<f32> {
+    let fb = max(P.fb_size, vec2<f32>(1.0));
+    return (px / fb) * 2.0 - vec2<f32>(1.0);
+}
+
 fn world_to_clip(world: vec2<f32>) -> vec2<f32> {
-    var q = (world - P.player_pos) * P.zoom;
-    q.x = q.x / max(P.aspect, 0.01);
-    q += vec2<f32>(P.shake * 0.002, P.shake * -0.0015);
-    return q;
+    return pixel_to_ndc(floor(world_to_pixel(world) + vec2<f32>(0.5)));
+}
+
+fn sprite_depth(sort_y: f32, stable: u32) -> f32 {
+    // Map visible camera Y to the depth buffer so top/bottom of the screen
+    // keep distinct order instead of clamping into one band.
+    let z_y = 0.5 + (sort_y - P.player_pos.y) * max(P.zoom, 0.0001) * 0.45;
+    let tie = f32(stable % 32768u) / 32768.0 * (0.45 / max(P.fb_size.y, 1.0));
+    return clamp(z_y + tie, 0.01, 0.98);
+}
+
+fn y_depth(sort_y: f32, stable: u32) -> f32 {
+    return sprite_depth(sort_y, stable);
+}
+
+fn clip_sprite(center: vec2<f32>, corner: vec2<f32>, half_world: f32, stable: u32) -> vec4<f32> {
+    let origin = floor(world_to_pixel(center) + vec2<f32>(0.5));
+    let half_px = max(floor(half_world * ppu() + 0.5), 1.0);
+    return vec4<f32>(pixel_to_ndc(origin + corner * half_px), sprite_depth(center.y, stable), 1.0);
+}
+
+fn clip_tile(t: vec2<i32>, corner: vec2<f32>, sort_y: f32) -> vec4<f32> {
+    let p = ppu();
+    let fb = max(P.fb_size, vec2<f32>(1.0));
+    let tile_px = p * P.chunk_size;
+    let origin = vec2<f32>(f32(t.x), f32(t.y)) * tile_px - cam_px() + 0.5 * fb + shake_px();
+    let px = origin + (corner * 0.5 + vec2<f32>(0.5)) * tile_px;
+    return vec4<f32>(pixel_to_ndc(px), y_depth(sort_y, 0u), 1.0);
 }
 
 fn imod(a: i32, m: i32) -> i32 {
@@ -1014,7 +1191,7 @@ fn map_in_room(t: vec2<i32>) -> bool {
     return lx > f.x0 && lx < f.x1 - 1 && ly > f.y0 && ly < f.y1 - 1;
 }
 
-fn is_wall_tile(t: vec2<i32>) -> bool {
+fn map_structure_wall(t: vec2<i32>) -> bool {
     let sx = floor_div(t.x, 40);
     let sy = floor_div(t.y, 40);
     let f = map_feature(sx, sy);
@@ -1028,6 +1205,27 @@ fn is_wall_tile(t: vec2<i32>) -> bool {
         }
     }
     return f.ruin != 0u && map_rect_has(lx, ly, f.rx0, f.ry0, f.rx1, f.ry1);
+}
+
+fn map_is_pillar_base(t: vec2<i32>) -> bool {
+    if (t.x >= -2 && t.x <= 2 && t.y >= -2 && t.y <= 2) {
+        return false;
+    }
+    let north = t + vec2<i32>(0, 1);
+    if (map_structure_wall(t) || map_structure_wall(north)) {
+        return false;
+    }
+    if (map_in_room(t) || map_in_room(north) || map_is_door(t) || map_is_door(north)) {
+        return false;
+    }
+    if ((map_hash(t.x, t.y + 1) % 61u) == 0u) {
+        return false;
+    }
+    return (map_hash(t.x, t.y) % 61u) == 0u;
+}
+
+fn is_wall_tile(t: vec2<i32>) -> bool {
+    return map_structure_wall(t) || map_is_pillar_base(t);
 }
 
 fn map_walkable(t: vec2<i32>) -> bool {
@@ -1046,6 +1244,9 @@ fn map_ground_id(t: vec2<i32>) -> u32 {
 }
 
 fn map_tile_id(t: vec2<i32>) -> u32 {
+    if (map_is_pillar_base(t)) {
+        return map_ground_id(t);
+    }
     if (!map_walkable(t)) {
         return 40u;
     }
@@ -1059,6 +1260,9 @@ fn map_overlay_id(t: vec2<i32>) -> u32 {
     if (!map_walkable(t) || map_in_room(t) || map_is_door(t)) {
         return 0u;
     }
+    if (map_is_pillar_base(t + vec2<i32>(0, -1))) {
+        return 0u;
+    }
     let h = map_hash(t.x, t.y);
     if ((h % 37u) == 0u) {
         return 64u;
@@ -1069,44 +1273,56 @@ fn map_overlay_id(t: vec2<i32>) -> u32 {
     return 0u;
 }
 
-fn atlas_uv(id: u32, local: vec2<f32>) -> vec2<f32> {
-    let cols = 12.0;
-    let rows = 11.0;
-    let col = f32(id % 12u);
-    let row = f32(id / 12u);
-    let pad = 0.5 / 16.0;
-    let u = (local.x * (1.0 - 2.0 * pad) + pad + col) / cols;
-    let v = ((1.0 - local.y) * (1.0 - 2.0 * pad) + pad + row) / rows;
-    return vec2<f32>(u, v);
+fn atlas_texel(id: u32, local: vec2<f32>) -> vec4<f32> {
+    let col = i32(id % 12u);
+    let row = i32(id / 12u);
+    let lx = clamp(local.x, 0.0, 0.9999);
+    let ly = clamp(1.0 - local.y, 0.0, 0.9999);
+    let p = vec2<i32>(col * 16 + i32(lx * 16.0), row * 16 + i32(ly * 16.0));
+    return textureLoad(atlas, p, 0);
+}
+
+fn vs_clear() -> VSOut {
+    var o: VSOut;
+    o.clip = vec4<f32>(9.0, 9.0, 1.0, 1.0);
+    o.uv = vec2<f32>(0.0);
+    o.color = vec4<f32>(1.0);
+    o.uv_over = vec2<f32>(0.0);
+    o.tile = 0u;
+    o.tile_over = 0u;
+    return o;
 }
 
 @vertex
 fn vs_tile(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VSOut {
-    var o: VSOut;
+    var o = vs_clear();
     var verts = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
         vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0)
     );
     let uv = verts[vid];
-    let gx = i32(iid % P.grid_dim);
-    let gy = i32(iid / P.grid_dim);
+    let span = max(P.vis_span_x, 1u);
+    let gx = i32(iid % span) + P.vis_origin.x;
+    let gy = i32(iid / span) + P.vis_origin.y;
     let half = i32(P.grid_dim / 2u);
     let t = world_tile(P.player_pos) + vec2<i32>(gx - half, gy - half);
     let center = (vec2<f32>(f32(t.x), f32(t.y)) + vec2<f32>(0.5, 0.5)) * P.chunk_size;
-    let wp = center + uv * (P.chunk_size * 0.5);
-    o.clip = vec4<f32>(world_to_clip(wp), 0.0, 1.0);
-    let id = map_tile_id(t);
     let local = uv * 0.5 + vec2<f32>(0.5, 0.5);
-    o.uv = atlas_uv(id, local);
+    var clip = clip_tile(t, uv, center.y);
+    clip.z = 0.999;
+    o.clip = clip;
+    let id = map_tile_id(t);
+    o.uv = local;
+    o.tile = id;
     let oid = map_overlay_id(t);
-    if (oid != 0u) {
-        o.uv_over = atlas_uv(oid, local);
-    } else {
-        o.uv_over = vec2<f32>(-1.0, -1.0);
-    }
+    o.tile_over = oid;
+    o.uv_over = local;
     o.color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     if (P.show_grid == 2u) {
-        let f = flow[iid];
+        let gxc = clamp(gx, 0, i32(P.grid_dim) - 1);
+        let gyc = clamp(gy, 0, i32(P.grid_dim) - 1);
+        let fi = u32(gyc) * P.grid_dim + u32(gxc);
+        let f = flow[fi];
         o.color = vec4<f32>(0.5 + 0.5 * f.dir.x, 0.5 + 0.5 * f.dir.y, 0.35, 1.0);
         if (f.wall != 0u) {
             o.color = vec4<f32>(0.15, 0.08, 0.08, 1.0);
@@ -1122,32 +1338,102 @@ fn vs_tile(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 
 @vertex
 fn vs_player(@builtin(vertex_index) vid: u32) -> VSOut {
-    var o: VSOut;
+    var o = vs_clear();
     var verts = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
         vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0)
     );
     let uv = verts[vid];
-    let wp = P.player_pos + uv * 8.0;
-    o.clip = vec4<f32>(world_to_clip(wp), 0.0, 1.0);
-    o.uv = atlas_uv(99u, uv * 0.5 + vec2<f32>(0.5, 0.5));
+    o.clip = clip_sprite(P.player_pos, uv, 8.0, 0u);
+    o.uv = uv * 0.5 + vec2<f32>(0.5, 0.5);
+    o.tile = 99u;
+    o.tile_over = 0u;
     o.color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
-    o.uv_over = vec2<f32>(-1.0, -1.0);
+    o.uv_over = vec2<f32>(0.0, 0.0);
+    return o;
+}
+
+fn vis_tile_of(iid: u32) -> vec2<i32> {
+    let span = max(P.vis_span_x, 1u);
+    let gx = i32(iid % span) + P.vis_origin.x;
+    let gy = i32(iid / span) + P.vis_origin.y;
+    let half = i32(P.grid_dim / 2u);
+    return world_tile(P.player_pos) + vec2<i32>(gx - half, gy - half);
+}
+
+fn player_behind_pillar(base_t: vec2<i32>) -> bool {
+    let col_x = (f32(base_t.x) + 0.5) * P.chunk_size;
+    let base_y0 = f32(base_t.y) * P.chunk_size;
+    let top_y1 = f32(base_t.y + 2) * P.chunk_size;
+    let p = P.player_pos;
+    if (abs(p.x - col_x) > P.player_radius + P.chunk_size * 0.45) {
+        return false;
+    }
+    if (p.y < base_y0) {
+        return false;
+    }
+    if (p.y > top_y1 + P.player_radius) {
+        return false;
+    }
+    return true;
+}
+
+@vertex
+fn vs_pillar(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VSOut {
+    var o = vs_clear();
+    var verts = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
+        vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0)
+    );
+    let tile_i = iid / 2u;
+    let is_top = (iid & 1u) != 0u;
+    let t = vis_tile_of(tile_i);
+    if (!map_is_pillar_base(t)) {
+        o.clip = vec4<f32>(9.0, 9.0, 1.0, 1.0);
+        o.uv_over = vec2<f32>(-1.0, -1.0);
+        return o;
+    }
+    let uv = verts[vid];
+    let base_c = (vec2<f32>(f32(t.x), f32(t.y)) + vec2<f32>(0.5, 0.5)) * P.chunk_size;
+    var id = 75u;
+    var tt = t;
+    if (is_top) {
+        tt.y += 1;
+        id = 63u;
+    }
+    var z = y_depth(base_c.y - P.chunk_size * 0.5, 1u);
+    if (is_top) {
+        z = max(z - 0.00015, 0.01);
+    }
+    var clip = clip_tile(tt, uv, base_c.y);
+    clip.z = z;
+    o.clip = clip;
+    o.uv = uv * 0.5 + vec2<f32>(0.5, 0.5);
+    o.tile = id;
+    o.tile_over = 0u;
+    o.uv_over = vec2<f32>(0.0, 0.0);
+    var a = 1.0;
+    if (player_behind_pillar(t)) {
+        a = 0.38;
+    }
+    o.color = vec4<f32>(1.0, 1.0, 1.0, a);
     return o;
 }
 
 @fragment
 fn fs_tile(in: VSOut) -> @location(0) vec4<f32> {
-    let g = textureSample(atlas, atlas_samp, in.uv);
-    let o = textureSample(atlas, atlas_samp, in.uv_over);
-    let use_over = select(0.0, o.a, in.uv_over.x >= 0.0);
-    let rgb = mix(g.rgb, o.rgb, use_over);
+    let g = atlas_texel(in.tile, in.uv);
+    var rgb = g.rgb;
+    if (in.tile_over != 0u) {
+        let o = atlas_texel(in.tile_over, in.uv);
+        rgb = mix(g.rgb, o.rgb, o.a);
+    }
     return vec4<f32>(rgb * in.color.rgb, 1.0);
 }
 
 @fragment
 fn fs_player(in: VSOut) -> @location(0) vec4<f32> {
-    let s = textureSample(atlas, atlas_samp, in.uv);
+    let s = atlas_texel(in.tile, in.uv);
     if (s.a < 0.1) {
         discard;
     }
@@ -1157,5 +1443,14 @@ fn fs_player(in: VSOut) -> @location(0) vec4<f32> {
         tint = vec3<f32>(1.0, 0.35 + 0.65 * t, 0.35 + 0.65 * t);
     }
     return vec4<f32>(s.rgb * in.color.rgb * tint, s.a);
+}
+
+@fragment
+fn fs_pillar(in: VSOut) -> @location(0) vec4<f32> {
+    let s = atlas_texel(in.tile, in.uv);
+    if (s.a < 0.1) {
+        discard;
+    }
+    return vec4<f32>(s.rgb * in.color.rgb, s.a * in.color.a);
 }
 )";

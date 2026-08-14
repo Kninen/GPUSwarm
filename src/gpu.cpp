@@ -1,6 +1,8 @@
 #include "gpu.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -280,7 +282,7 @@ void GpuContext::poll_boot() {
                 adapter_attempt = 2;
                 adapter_failed = false;
                 web_status("Retrying adapter without a surface constraint…");
-                submit_adapter_request(this, nullptr, WGPUFeatureLevel_Undefined);
+                submit_adapter_request(this, nullptr, WGPUFeatureLevel_Core);
                 return;
             }
             web_status("No WebGPU adapter. Use Chrome or Edge with WebGPU enabled.");
@@ -384,6 +386,22 @@ void GpuContext::configure_surface(uint32_t w, uint32_t h) {
     wgpuSurfaceConfigure(surface, &config);
     wgpuSurfaceCapabilitiesFreeMembers(caps);
 }
+
+#if defined(__EMSCRIPTEN__)
+void gpu_web_canvas_pixels(uint32_t* out_w, uint32_t* out_h) {
+    const double css_w = EM_ASM_DOUBLE({ return window.innerWidth; });
+    const double css_h = EM_ASM_DOUBLE({ return window.innerHeight; });
+    const double dpr = std::max(1.0, emscripten_get_device_pixel_ratio());
+    const int css_iw = std::max(1, int(std::lround(css_w)));
+    const int css_ih = std::max(1, int(std::lround(css_h)));
+    const int w = std::max(1, int(std::lround(double(css_iw) * dpr)));
+    const int h = std::max(1, int(std::lround(double(css_ih) * dpr)));
+    emscripten_set_canvas_element_size("#canvas", w, h);
+    emscripten_set_element_css_size("#canvas", double(css_iw), double(css_ih));
+    if (out_w) *out_w = uint32_t(w);
+    if (out_h) *out_h = uint32_t(h);
+}
+#endif
 
 bool GpuContext::cycle_present_mode() {
     ++present_choice;

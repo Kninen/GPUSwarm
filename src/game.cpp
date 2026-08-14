@@ -46,10 +46,12 @@ struct alignas(16) SimParams {
     float spawn_radius;
     float shake;
     uint32_t show_grid;
-    uint32_t _pad0 = 0;
-    float _pad1[2] = {0, 0};
+    uint32_t vis_span_x;
+    int32_t vis_origin[2];
+    float fb_size[2];
+    float _pad2[2] = {0, 0};
 };
-static_assert(sizeof(SimParams) == 112, "SimParams WGSL layout");
+static_assert(sizeof(SimParams) == 128, "SimParams WGSL layout");
 
 struct Enemy {
     float pos[2];
@@ -218,6 +220,21 @@ WGPURenderPipeline make_render(WGPUDevice device, WGPUPipelineLayout layout, WGP
     frag.targetCount = 1;
     frag.targets = &ct;
 
+    WGPUStencilFaceState face = {};
+    face.compare = WGPUCompareFunction_Always;
+    face.failOp = WGPUStencilOperation_Keep;
+    face.depthFailOp = WGPUStencilOperation_Keep;
+    face.passOp = WGPUStencilOperation_Keep;
+
+    WGPUDepthStencilState ds = {};
+    ds.format = WGPUTextureFormat_Depth24Plus;
+    ds.depthWriteEnabled = WGPUOptionalBool_True;
+    ds.depthCompare = WGPUCompareFunction_Less;
+    ds.stencilFront = face;
+    ds.stencilBack = face;
+    ds.stencilReadMask = 0xffffffffu;
+    ds.stencilWriteMask = 0xffffffffu;
+
     WGPURenderPipelineDescriptor d = {};
     d.label = gpu_sv(label);
     d.layout = layout;
@@ -227,6 +244,7 @@ WGPURenderPipeline make_render(WGPUDevice device, WGPUPipelineLayout layout, WGP
     d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
     d.primitive.cullMode = WGPUCullMode_None;
     d.primitive.frontFace = WGPUFrontFace_CCW;
+    d.depthStencil = &ds;
     d.multisample.count = 1;
     d.multisample.mask = 0xffffffffu;
     return wgpuDeviceCreateRenderPipeline(device, &d);
@@ -260,9 +278,6 @@ bool Game::init(GLFWwindow* window, GpuContext* gpu) {
         return false;
     }
 
-    compute_bg_ = make_compute_bind();
-    if (!compute_bg_) return false;
-
     WGPUBindGroupEntry e_tiles[] = {
         bg_entry(0, buf_params_),
         tex_bg(1, atlas_.view),
@@ -276,13 +291,20 @@ bool Game::init(GLFWwindow* window, GpuContext* gpu) {
         bg_entry(3, buf_gems_),
         tex_bg(4, atlas_.view),
         samp_bg(5, atlas_.sampler),
+        bg_entry(6, buf_visible_),
     };
     bg_bg_ = bind_pipeline(p_bg_, e_tiles, 4);
     bg_player_ = bind_pipeline(p_player_, e_tiles, 4);
-    bg_enemy_ = bind_pipeline(p_enemy_, e_all, 6);
-    bg_gem_ = bind_pipeline(p_gem_, e_all, 6);
-    bg_proj_ = bind_pipeline(p_proj_, e_all, 6);
+    bg_enemy_ = bind_pipeline(p_enemy_, e_all, 7);
+    bg_gem_ = bind_pipeline(p_gem_, e_all, 7);
+    bg_proj_ = bind_pipeline(p_proj_, e_all, 7);
     if (!bg_bg_ || !bg_enemy_ || !bg_gem_ || !bg_proj_ || !bg_player_) return false;
+
+    compute_bg_ = make_compute_bind();
+    cull_bg_ = make_cull_bind();
+    if (!compute_bg_ || !cull_bg_) return false;
+
+    ensure_depth(width_, height_);
 
     restart();
     std::printf("Workers: %u CPU threads, %u GPU workgroups (256 wide) for %u enemies\n",
@@ -312,17 +334,18 @@ bool Game::create_pipelines() {
     c_bgl.entries = c_entries;
     compute_bgl_ = wgpuDeviceCreateBindGroupLayout(device, &c_bgl);
 
-    WGPUBindGroupLayoutEntry r_entries[6] = {
+    WGPUBindGroupLayoutEntry r_entries[7] = {
         buf_entry(0, render_vis, WGPUBufferBindingType_Uniform, sizeof(SimParams)),
         buf_entry(1, render_vis, WGPUBufferBindingType_ReadOnlyStorage, sizeof(Enemy) * kMaxEnemies),
         buf_entry(2, render_vis, WGPUBufferBindingType_ReadOnlyStorage, sizeof(Projectile) * kMaxProj),
         buf_entry(3, render_vis, WGPUBufferBindingType_ReadOnlyStorage, sizeof(Gem) * kMaxGems),
         tex_entry(4, render_vis),
         samp_entry(5, render_vis),
+        buf_entry(6, render_vis, WGPUBufferBindingType_ReadOnlyStorage, sizeof(uint32_t) * kMaxEnemies),
     };
     WGPUBindGroupLayoutDescriptor r_bgl = {};
     r_bgl.label = gpu_sv("render_bgl");
-    r_bgl.entryCount = 6;
+    r_bgl.entryCount = 7;
     r_bgl.entries = r_entries;
     render_bgl_ = wgpuDeviceCreateBindGroupLayout(device, &r_bgl);
 
@@ -343,6 +366,23 @@ bool Game::create_pipelines() {
     p_flow_init_ = make_compute(device, compute_pl_, compute_shader_, "cs_flow_init", "flow_init");
     p_flow_relax_ = make_compute(device, compute_pl_, compute_shader_, "cs_flow_relax", "flow_relax");
     p_flow_vec_ = make_compute(device, compute_pl_, compute_shader_, "cs_flow_vector", "flow_vec");
+
+    WGPUBindGroupLayoutEntry cull_entries[4] = {
+        buf_entry(0, compute_vis, WGPUBufferBindingType_Uniform, sizeof(SimParams)),
+        buf_entry(1, compute_vis, WGPUBufferBindingType_Storage, sizeof(Enemy) * kMaxEnemies),
+        buf_entry(8, compute_vis, WGPUBufferBindingType_Storage, sizeof(uint32_t) * kMaxEnemies),
+        buf_entry(9, compute_vis, WGPUBufferBindingType_Storage, 16),
+    };
+    WGPUBindGroupLayoutDescriptor cull_bgl = {};
+    cull_bgl.label = gpu_sv("cull_bgl");
+    cull_bgl.entryCount = 4;
+    cull_bgl.entries = cull_entries;
+    cull_bgl_ = wgpuDeviceCreateBindGroupLayout(device, &cull_bgl);
+    WGPUPipelineLayoutDescriptor cull_pl = {};
+    cull_pl.bindGroupLayoutCount = 1;
+    cull_pl.bindGroupLayouts = &cull_bgl_;
+    cull_pl_ = wgpuDeviceCreatePipelineLayout(device, &cull_pl);
+    p_cull_ = make_compute(device, cull_pl_, compute_shader_, "cs_cull", "cull");
 
     WGPUBlendState alpha = blend_alpha();
     WGPUBlendState add = blend_add();
@@ -367,19 +407,23 @@ bool Game::create_pipelines() {
     p_bg_ = make_render(device, tile_pl_, bg_shader_, fmt, "vs_tile", "fs_tile", nullptr, "tiles");
     p_player_ = make_render(device, tile_pl_, bg_shader_, fmt, "vs_player", "fs_player", &alpha,
                             "player");
+    p_pillar_ = make_render(device, tile_pl_, bg_shader_, fmt, "vs_pillar", "fs_pillar", &alpha,
+                            "pillar");
     p_enemy_ = make_render(device, render_pl_, render_shader_, fmt, "vs_enemy", "fs_sprite", &alpha,
                            "enemy");
     p_gem_ = make_render(device, render_pl_, render_shader_, fmt, "vs_gem", "fs_sprite", &alpha, "gem");
     p_proj_ = make_render(device, render_pl_, render_shader_, fmt, "vs_proj", "fs_sprite", &add, "proj");
 
     if (!p_clear_ || !p_hash_ || !p_sim_ || !p_fx_ || !p_flow_init_ || !p_flow_relax_ ||
-        !p_flow_vec_ || !p_bg_ || !p_enemy_ || !p_gem_ || !p_proj_ || !p_player_) {
+        !p_flow_vec_ || !p_cull_ || !p_bg_ || !p_enemy_ || !p_gem_ || !p_proj_ || !p_player_ ||
+        !p_pillar_) {
         std::fprintf(stderr,
                      "Pipeline create failed: clear=%d hash=%d sim=%d fx=%d flowi=%d flowr=%d "
-                     "flowv=%d bg=%d enemy=%d gem=%d proj=%d player=%d\n",
+                     "flowv=%d cull=%d bg=%d enemy=%d gem=%d proj=%d player=%d pillar=%d\n",
                      int(!!p_clear_), int(!!p_hash_), int(!!p_sim_), int(!!p_fx_),
-                     int(!!p_flow_init_), int(!!p_flow_relax_), int(!!p_flow_vec_), int(!!p_bg_),
-                     int(!!p_enemy_), int(!!p_gem_), int(!!p_proj_), int(!!p_player_));
+                     int(!!p_flow_init_), int(!!p_flow_relax_), int(!!p_flow_vec_), int(!!p_cull_),
+                     int(!!p_bg_), int(!!p_enemy_), int(!!p_gem_), int(!!p_proj_), int(!!p_player_),
+                     int(!!p_pillar_));
         return false;
     }
     return true;
@@ -409,8 +453,14 @@ bool Game::create_buffers() {
                                         WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst, "stats_read");
     buf_flow_ = gpu_create_buffer(device, sizeof(FlowCell) * kGrid * kGrid,
                                   WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "flow");
+    buf_visible_ = gpu_create_buffer(device, sizeof(uint32_t) * kMaxEnemies,
+                                     WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "visible");
+    buf_indirect_ = gpu_create_buffer(device, 256,
+                                      WGPUBufferUsage_Indirect | WGPUBufferUsage_Storage |
+                                          WGPUBufferUsage_CopyDst,
+                                      "draw_indirect");
     return buf_params_ && buf_enemies_ && buf_proj_ && buf_gems_ && buf_chunks_ && buf_next_ &&
-           buf_stats_ && buf_stats_read_ && buf_flow_;
+           buf_stats_ && buf_stats_read_ && buf_flow_ && buf_visible_ && buf_indirect_;
 }
 
 WGPUBindGroup Game::make_compute_bind() {
@@ -424,6 +474,21 @@ WGPUBindGroup Game::make_compute_bind() {
     d.entryCount = 8;
     d.entries = entries;
     d.label = gpu_sv("compute_bg");
+    return wgpuDeviceCreateBindGroup(gpu_->device, &d);
+}
+
+WGPUBindGroup Game::make_cull_bind() {
+    WGPUBindGroupEntry entries[4] = {
+        bg_entry(0, buf_params_),
+        bg_entry(1, buf_enemies_),
+        bg_entry(8, buf_visible_),
+        bg_entry(9, buf_indirect_),
+    };
+    WGPUBindGroupDescriptor d = {};
+    d.layout = cull_bgl_;
+    d.entryCount = 4;
+    d.entries = entries;
+    d.label = gpu_sv("cull_bg");
     return wgpuDeviceCreateBindGroup(gpu_->device, &d);
 }
 
@@ -456,6 +521,7 @@ void Game::restart() {
     seed_ += 0x9e3779b9u;
     enemy_count_ = 0;
     spawn_accum_ = 0.f;
+    flow_valid_ = false;
 
     std::vector<Enemy> host(kMaxEnemies);
     workers_->wait_idle();
@@ -472,6 +538,37 @@ void Game::resize(uint32_t w, uint32_t h) {
     width_ = w;
     height_ = h;
     gpu_->configure_surface(w, h);
+    ensure_depth(w, h);
+}
+
+void Game::ensure_depth(uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0 || !gpu_ || !gpu_->device) return;
+    if (depth_view_ && depth_w_ == w && depth_h_ == h) return;
+    if (depth_view_) wgpuTextureViewRelease(depth_view_);
+    if (depth_tex_) wgpuTextureRelease(depth_tex_);
+    depth_view_ = nullptr;
+    depth_tex_ = nullptr;
+
+    WGPUTextureDescriptor td = {};
+    td.label = gpu_sv("depth");
+    td.usage = WGPUTextureUsage_RenderAttachment;
+    td.dimension = WGPUTextureDimension_2D;
+    td.size = {w, h, 1};
+    td.format = WGPUTextureFormat_Depth24Plus;
+    td.mipLevelCount = 1;
+    td.sampleCount = 1;
+    depth_tex_ = wgpuDeviceCreateTexture(gpu_->device, &td);
+    if (!depth_tex_) return;
+
+    WGPUTextureViewDescriptor vd = {};
+    vd.format = WGPUTextureFormat_Depth24Plus;
+    vd.dimension = WGPUTextureViewDimension_2D;
+    vd.mipLevelCount = 1;
+    vd.arrayLayerCount = 1;
+    vd.aspect = WGPUTextureAspect_All;
+    depth_view_ = wgpuTextureCreateView(depth_tex_, &vd);
+    depth_w_ = w;
+    depth_h_ = h;
 }
 
 void Game::on_scroll(double yoff) {
@@ -480,7 +577,7 @@ void Game::on_scroll(double yoff) {
     const float aspect = height_ > 0 ? float(width_) / float(height_) : 1.f;
     const float cover = float(kGrid / 2u) * kChunkSize * 0.90f;
     const float min_zoom = std::max(kZoomMin, aspect / cover);
-    zoom_ = std::clamp(zoom_, min_zoom, kZoomMax);
+    zoom_ = clamp_pixel_zoom(zoom_, float(height_), min_zoom, kZoomMax);
 }
 
 void Game::write_params() {
@@ -493,6 +590,8 @@ void Game::write_params() {
     p.player_vel[1] = player_vy_;
     p.zoom = zoom_;
     p.aspect = height_ > 0 ? float(width_) / float(height_) : 1.f;
+    p.fb_size[0] = float(std::max(1u, width_));
+    p.fb_size[1] = float(std::max(1u, height_));
     p.chunk_size = kChunkSize;
     p.player_radius = kPlayerRadius;
     p.knife_radius = 4.0f;
@@ -514,7 +613,22 @@ void Game::write_params() {
     p.magnet_radius = std::min(38.f + float(level_) * 2.5f, p.spawn_radius * 0.16f);
     p.shake = shake_;
     p.show_grid = show_grid_;
+    const int half = int(kGrid / 2);
+    const int rad_x =
+        std::clamp(int(std::ceil(camera_half_width(zoom_, p.aspect) / kChunkSize)) + 1, 1, half);
+    const int rad_y =
+        std::clamp(int(std::ceil(camera_half_height(zoom_) / kChunkSize)) + 1, 1, half);
+    const int x0 = std::max(0, half - rad_x);
+    const int y0 = std::max(0, half - rad_y);
+    const int x1 = std::min(int(kGrid), half + rad_x + 1);
+    const int y1 = std::min(int(kGrid), half + rad_y + 1);
+    p.vis_span_x = uint32_t(std::max(1, x1 - x0));
+    p.vis_origin[0] = x0;
+    p.vis_origin[1] = y0;
+    tile_instances_ = p.vis_span_x * uint32_t(std::max(1, y1 - y0));
     wgpuQueueWriteBuffer(gpu_->queue, buf_params_, 0, &p, sizeof(p));
+    const uint32_t draw_zero[4] = {6u, 0u, 0u, 0u};
+    wgpuQueueWriteBuffer(gpu_->queue, buf_indirect_, 0, draw_zero, sizeof(draw_zero));
 }
 
 void Game::update(GLFWwindow* window, float dt) {
@@ -551,7 +665,7 @@ void Game::update(GLFWwindow* window, float dt) {
     const float aspect = height_ > 0 ? float(width_) / float(height_) : 1.f;
     const float cover = float(kGrid / 2u) * kChunkSize * 0.90f;
     const float min_zoom = std::max(kZoomMin, aspect / cover);
-    zoom_ = std::clamp(zoom_, min_zoom, kZoomMax);
+    zoom_ = clamp_pixel_zoom(zoom_, float(height_), min_zoom, kZoomMax);
 
     if (!paused_ && !dead_) {
         time_ += dt;
@@ -641,6 +755,12 @@ void Game::render() {
     }
 
     WGPUTextureView view = wgpuTextureCreateView(surf.texture, nullptr);
+    ensure_depth(width_, height_);
+    if (!depth_view_) {
+        wgpuTextureViewRelease(view);
+        wgpuTextureRelease(surf.texture);
+        return;
+    }
     WGPUCommandEncoderDescriptor ed = {};
     ed.label = gpu_sv("frame");
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu_->device, &ed);
@@ -657,13 +777,21 @@ void Game::render() {
     ca.storeOp = WGPUStoreOp_Store;
     ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
     ca.clearValue = WGPUColor{0.05, 0.03, 0.08, 1.0};
+    WGPURenderPassDepthStencilAttachment da = {};
+    da.view = depth_view_;
+    da.depthLoadOp = WGPULoadOp_Clear;
+    da.depthStoreOp = WGPUStoreOp_Discard;
+    da.depthClearValue = 1.0f;
+    da.stencilLoadOp = WGPULoadOp_Undefined;
+    da.stencilStoreOp = WGPUStoreOp_Undefined;
     WGPURenderPassDescriptor rd = {};
     rd.colorAttachmentCount = 1;
     rd.colorAttachments = &ca;
+    rd.depthStencilAttachment = &da;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
     wgpuRenderPassEncoderSetPipeline(rp, p_bg_);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, bg_bg_, 0, nullptr);
-    wgpuRenderPassEncoderDraw(rp, 6, kGrid * kGrid, 0, 0);
+    wgpuRenderPassEncoderDraw(rp, 6, tile_instances_, 0, 0);
 
     wgpuRenderPassEncoderSetPipeline(rp, p_gem_);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, bg_gem_, 0, nullptr);
@@ -671,7 +799,7 @@ void Game::render() {
 
     wgpuRenderPassEncoderSetPipeline(rp, p_enemy_);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, bg_enemy_, 0, nullptr);
-    wgpuRenderPassEncoderDraw(rp, 6, enemy_count_, 0, 0);
+    wgpuRenderPassEncoderDrawIndirect(rp, buf_indirect_, 0);
 
     wgpuRenderPassEncoderSetPipeline(rp, p_proj_);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, bg_proj_, 0, nullptr);
@@ -680,6 +808,10 @@ void Game::render() {
     wgpuRenderPassEncoderSetPipeline(rp, p_player_);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, bg_player_, 0, nullptr);
     wgpuRenderPassEncoderDraw(rp, 6, 1, 0, 0);
+
+    wgpuRenderPassEncoderSetPipeline(rp, p_pillar_);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, bg_bg_, 0, nullptr);
+    wgpuRenderPassEncoderDraw(rp, 6, tile_instances_ * 2u, 0, 0);
 
     wgpuRenderPassEncoderEnd(rp);
     wgpuRenderPassEncoderRelease(rp);
@@ -711,11 +843,12 @@ void Game::render() {
 }
 
 void Game::encode_compute(WGPUCommandEncoder enc) {
-    auto dispatch = [&](WGPUComputePipeline pipe, uint32_t groups) {
+    auto dispatch = [&](WGPUComputePipeline pipe, WGPUBindGroup bg, uint32_t groups) {
+        if (groups == 0) return;
         WGPUComputePassDescriptor pd = {};
         WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, &pd);
         wgpuComputePassEncoderSetPipeline(pass, pipe);
-        wgpuComputePassEncoderSetBindGroup(pass, 0, compute_bg_, 0, nullptr);
+        wgpuComputePassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
         wgpuComputePassEncoderDispatchWorkgroups(pass, groups, 1, 1);
         wgpuComputePassEncoderEnd(pass);
         wgpuComputePassEncoderRelease(pass);
@@ -724,13 +857,30 @@ void Game::encode_compute(WGPUCommandEncoder enc) {
     const uint32_t enemy_groups = (enemy_count_ + 255) / 256;
     const uint32_t chunk_groups = (kGrid * kGrid + 255) / 256;
     const uint32_t fx_groups = (std::max(kMaxProj, kMaxGems) + 63) / 64;
-    dispatch(p_flow_init_, chunk_groups);
-    for (uint32_t i = 0; i < kFlowRelaxIters; i++) dispatch(p_flow_relax_, chunk_groups);
-    dispatch(p_flow_vec_, chunk_groups);
-    dispatch(p_clear_, chunk_groups);
-    dispatch(p_hash_, enemy_groups);
-    dispatch(p_sim_, enemy_groups);
-    dispatch(p_fx_, fx_groups);
+    const bool sim_on = !paused_ && !dead_;
+
+    if (sim_on) {
+        const int tx = int(std::floor(player_x_ / kChunkSize));
+        const int ty = int(std::floor(player_y_ / kChunkSize));
+        if (!flow_valid_ || tx != flow_tx_ || ty != flow_ty_) {
+            const float aspect = height_ > 0 ? float(width_) / float(height_) : 1.f;
+            const float need = spawn_rim(zoom_, aspect) * 0.6f / kChunkSize + 4.f;
+            const uint32_t flow_iters =
+                std::clamp(uint32_t(std::ceil(need)), 8u, kFlowRelaxIters);
+            dispatch(p_flow_init_, compute_bg_, chunk_groups);
+            for (uint32_t i = 0; i < flow_iters; i++) dispatch(p_flow_relax_, compute_bg_, chunk_groups);
+            dispatch(p_flow_vec_, compute_bg_, chunk_groups);
+            flow_valid_ = true;
+            flow_tx_ = tx;
+            flow_ty_ = ty;
+        }
+        dispatch(p_clear_, compute_bg_, chunk_groups);
+        dispatch(p_hash_, compute_bg_, enemy_groups);
+        dispatch(p_sim_, compute_bg_, enemy_groups);
+        dispatch(p_fx_, compute_bg_, fx_groups);
+    }
+
+    dispatch(p_cull_, cull_bg_, enemy_groups);
 }
 
 bool Game::run_self_test() {
@@ -750,6 +900,7 @@ bool Game::run_self_test() {
     level_ = 1;
     seed_ = 1;
     map_pending_ = true; // skip async HUD map during the test
+    flow_valid_ = false;
 
     test_aura_only_ = true;
     std::vector<Enemy> host(n);
@@ -902,6 +1053,7 @@ void Game::on_stats_mapped(WGPUMapAsyncStatus status) {
 
 void Game::shutdown() {
     if (compute_bg_) wgpuBindGroupRelease(compute_bg_);
+    if (cull_bg_) wgpuBindGroupRelease(cull_bg_);
     if (bg_bg_) wgpuBindGroupRelease(bg_bg_);
     if (bg_enemy_) wgpuBindGroupRelease(bg_enemy_);
     if (bg_gem_) wgpuBindGroupRelease(bg_gem_);
@@ -914,17 +1066,21 @@ void Game::shutdown() {
     if (p_flow_init_) wgpuComputePipelineRelease(p_flow_init_);
     if (p_flow_relax_) wgpuComputePipelineRelease(p_flow_relax_);
     if (p_flow_vec_) wgpuComputePipelineRelease(p_flow_vec_);
+    if (p_cull_) wgpuComputePipelineRelease(p_cull_);
     if (p_bg_) wgpuRenderPipelineRelease(p_bg_);
     if (p_enemy_) wgpuRenderPipelineRelease(p_enemy_);
     if (p_gem_) wgpuRenderPipelineRelease(p_gem_);
     if (p_proj_) wgpuRenderPipelineRelease(p_proj_);
     if (p_player_) wgpuRenderPipelineRelease(p_player_);
+    if (p_pillar_) wgpuRenderPipelineRelease(p_pillar_);
     if (compute_pl_) wgpuPipelineLayoutRelease(compute_pl_);
     if (render_pl_) wgpuPipelineLayoutRelease(render_pl_);
     if (tile_pl_) wgpuPipelineLayoutRelease(tile_pl_);
+    if (cull_pl_) wgpuPipelineLayoutRelease(cull_pl_);
     if (compute_bgl_) wgpuBindGroupLayoutRelease(compute_bgl_);
     if (render_bgl_) wgpuBindGroupLayoutRelease(render_bgl_);
     if (tile_bgl_) wgpuBindGroupLayoutRelease(tile_bgl_);
+    if (cull_bgl_) wgpuBindGroupLayoutRelease(cull_bgl_);
     if (compute_shader_) wgpuShaderModuleRelease(compute_shader_);
     if (render_shader_) wgpuShaderModuleRelease(render_shader_);
     if (bg_shader_) wgpuShaderModuleRelease(bg_shader_);
@@ -937,5 +1093,11 @@ void Game::shutdown() {
     if (buf_stats_) wgpuBufferRelease(buf_stats_);
     if (buf_stats_read_) wgpuBufferRelease(buf_stats_read_);
     if (buf_flow_) wgpuBufferRelease(buf_flow_);
+    if (buf_visible_) wgpuBufferRelease(buf_visible_);
+    if (buf_indirect_) wgpuBufferRelease(buf_indirect_);
+    if (depth_view_) wgpuTextureViewRelease(depth_view_);
+    if (depth_tex_) wgpuTextureRelease(depth_tex_);
+    depth_view_ = nullptr;
+    depth_tex_ = nullptr;
     atlas_.release();
 }
